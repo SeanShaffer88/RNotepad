@@ -13,9 +13,18 @@
 
 #include <shlobj.h>
 #include <strsafe.h>
+#include <commctrl.h>
 
 NOTEPAD_GLOBALS Globals;
 static ATOM aFINDMSGSTRING;
+
+/* NotepadDark additions: dark theme + session persistence */
+#define DARK_BG_COLOR   RGB(0x1E, 0x1E, 0x1E)
+#define DARK_TEXT_COLOR RGB(0xE6, 0xE6, 0xE6)
+#define SESSION_TIMER_ID 1
+#define SESSION_SAVE_MS  500
+static HBRUSH s_hDarkBrush = NULL;
+static VOID NOTEPAD_SaveSession(VOID);
 
 VOID NOTEPAD_EnableSearchMenu()
 {
@@ -52,9 +61,9 @@ static int NOTEPAD_MenuCommand(WPARAM wParam)
     {
     case CMD_NEW:        DIALOG_FileNew(); break;
     case CMD_NEW_WINDOW: DIALOG_FileNewWindow(); break;
-    case CMD_OPEN:       DIALOG_FileOpen(); break;
-    case CMD_SAVE:       DIALOG_FileSave(); break;
-    case CMD_SAVE_AS:    DIALOG_FileSaveAs(); break;
+    case CMD_OPEN:       DIALOG_FileOpen(); NOTEPAD_SaveSession(); break;
+    case CMD_SAVE:       DIALOG_FileSave(); NOTEPAD_SaveSession(); break;
+    case CMD_SAVE_AS:    DIALOG_FileSaveAs(); NOTEPAD_SaveSession(); break;
     case CMD_PRINT:      DIALOG_FilePrint(); break;
     case CMD_PAGE_SETUP: DIALOG_FilePageSetup(); break;
     case CMD_EXIT:       DIALOG_FileExit(); break;
@@ -266,6 +275,276 @@ static VOID NOTEPAD_InitData(HINSTANCE hInstance)
 }
 
 /***********************************************************************
+ * NotepadDark: dark title bar via immersive dark mode (Win10/11).
+ * Loaded dynamically so the exe still runs on older Windows.
+ */
+static VOID ApplyDarkTitleBar(HWND hWnd)
+{
+    typedef HRESULT (WINAPI *PFN_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
+    HMODULE hDwm = LoadLibraryW(L"dwmapi.dll");
+    if (hDwm)
+    {
+        PFN_DwmSetWindowAttribute pfn =
+            (PFN_DwmSetWindowAttribute)GetProcAddress(hDwm, "DwmSetWindowAttribute");
+        if (pfn)
+        {
+            BOOL bDark = TRUE;
+            /* DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (19 on older builds) */
+            if (FAILED(pfn(hWnd, 20, &bDark, sizeof(bDark))))
+                pfn(hWnd, 19, &bDark, sizeof(bDark));
+        }
+        FreeLibrary(hDwm);
+    }
+}
+
+/***********************************************************************
+ * NotepadDark: session persistence (Notepad++ style).
+ *
+ * Session file format (all header lines are UTF-8, CRLF terminated):
+ *   line 1: NOTEPADDARK-SESSION-1
+ *   line 2: current file path (may be empty for untitled)
+ *   line 3: selStart selEnd wrap fontHeight encoding fontFaceName
+ *   rest:   the editor text, raw UTF-8
+ */
+static BOOL GetSessionPath(LPWSTR szPath, DWORD cchPath)
+{
+    static WCHAR s_szSessionPath[MAX_PATH] = L"";
+    WCHAR szDir[MAX_PATH];
+    LPWSTR pSlash;
+    HANDLE hFile;
+
+    if (s_szSessionPath[0])
+    {
+        StringCchCopyW(szPath, cchPath, s_szSessionPath);
+        return TRUE;
+    }
+
+    /* First choice: a file named "session" next to the exe */
+    if (GetModuleFileNameW(NULL, szDir, _countof(szDir)))
+    {
+        pSlash = wcsrchr(szDir, L'\\');
+        if (pSlash)
+        {
+            *pSlash = 0;
+            StringCchPrintfW(s_szSessionPath, _countof(s_szSessionPath), L"%s\\session", szDir);
+            hFile = CreateFileW(s_szSessionPath, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                                OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hFile != INVALID_HANDLE_VALUE)
+            {
+                CloseHandle(hFile);
+                StringCchCopyW(szPath, cchPath, s_szSessionPath);
+                return TRUE;
+            }
+            s_szSessionPath[0] = 0;
+        }
+    }
+
+    /* Fallback: %APPDATA%\NotepadDark\session */
+    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, szDir)))
+    {
+        StringCchPrintfW(s_szSessionPath, _countof(s_szSessionPath), L"%s\\NotepadDark", szDir);
+        CreateDirectoryW(s_szSessionPath, NULL);
+        StringCchCatW(s_szSessionPath, _countof(s_szSessionPath), L"\\session");
+        StringCchCopyW(szPath, cchPath, s_szSessionPath);
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+static VOID NOTEPAD_SaveSession(VOID)
+{
+    WCHAR szPath[MAX_PATH];
+    WCHAR szHeader[1024];
+    DWORD dwSelStart = 0, dwSelEnd = 0;
+    INT cchText, cbHeader, cbText;
+    LPWSTR pszText = NULL;
+    LPSTR pszUtf8 = NULL, pszHeaderUtf8 = NULL;
+    HANDLE hFile;
+    DWORD dwWritten;
+
+    if (!Globals.hEdit || !GetSessionPath(szPath, _countof(szPath)))
+        return;
+
+    cchText = GetWindowTextLengthW(Globals.hEdit);
+    pszText = (LPWSTR)HeapAlloc(GetProcessHeap(), 0, (cchText + 1) * sizeof(WCHAR));
+    if (!pszText)
+        return;
+    GetWindowTextW(Globals.hEdit, pszText, cchText + 1);
+    SendMessageW(Globals.hEdit, EM_GETSEL, (WPARAM)&dwSelStart, (LPARAM)&dwSelEnd);
+
+    StringCchPrintfW(szHeader, _countof(szHeader),
+                     L"NOTEPADDARK-SESSION-1\r\n%s\r\n%lu %lu %d %ld %d %s\r\n",
+                     Globals.szFileName,
+                     (unsigned long)dwSelStart, (unsigned long)dwSelEnd,
+                     Globals.bWrapLongLines ? 1 : 0,
+                     (long)Globals.lfFont.lfHeight,
+                     (int)Globals.encFile,
+                     Globals.lfFont.lfFaceName);
+
+    cbHeader = WideCharToMultiByte(CP_UTF8, 0, szHeader, -1, NULL, 0, NULL, NULL);
+    cbText = WideCharToMultiByte(CP_UTF8, 0, pszText, cchText, NULL, 0, NULL, NULL);
+    pszHeaderUtf8 = (LPSTR)HeapAlloc(GetProcessHeap(), 0, cbHeader + 1);
+    pszUtf8 = (LPSTR)HeapAlloc(GetProcessHeap(), 0, cbText + 1);
+    if (pszHeaderUtf8 && pszUtf8)
+    {
+        WideCharToMultiByte(CP_UTF8, 0, szHeader, -1, pszHeaderUtf8, cbHeader, NULL, NULL);
+        WideCharToMultiByte(CP_UTF8, 0, pszText, cchText, pszUtf8, cbText, NULL, NULL);
+
+        hFile = CreateFileW(szPath, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hFile != INVALID_HANDLE_VALUE)
+        {
+            WriteFile(hFile, pszHeaderUtf8, cbHeader - 1, &dwWritten, NULL);
+            if (cbText > 0)
+                WriteFile(hFile, pszUtf8, cbText, &dwWritten, NULL);
+            CloseHandle(hFile);
+        }
+    }
+
+    if (pszHeaderUtf8) HeapFree(GetProcessHeap(), 0, pszHeaderUtf8);
+    if (pszUtf8) HeapFree(GetProcessHeap(), 0, pszUtf8);
+    HeapFree(GetProcessHeap(), 0, pszText);
+}
+
+static LONG ParseLong(LPCSTR *pp, BOOL *pbOK)
+{
+    LPCSTR p = *pp;
+    LONG sign = 1, value = 0;
+    BOOL bAny = FALSE;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '-') { sign = -1; p++; }
+    while (*p >= '0' && *p <= '9') { value = value * 10 + (*p - '0'); bAny = TRUE; p++; }
+    *pp = p;
+    *pbOK = bAny;
+    return sign * value;
+}
+
+static VOID NOTEPAD_LoadSession(VOID)
+{
+    WCHAR szPath[MAX_PATH];
+    HANDLE hFile;
+    DWORD dwSize, dwRead;
+    LPSTR pszData = NULL, p, pLine2, pLine3, pText;
+    LONG lSelStart, lSelEnd, lWrap, lFontHeight, lEnc;
+    BOOL bOK;
+    WCHAR szFile[MAX_PATH];
+    WCHAR szFace[LF_FACESIZE];
+    LPWSTR pszText = NULL;
+    INT cchText;
+
+    if (!Globals.hEdit || !GetSessionPath(szPath, _countof(szPath)))
+        return;
+
+    hFile = CreateFileW(szPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE)
+        return;
+    dwSize = GetFileSize(hFile, NULL);
+    if (dwSize == INVALID_FILE_SIZE || dwSize < 24)
+    {
+        CloseHandle(hFile);
+        return;
+    }
+    pszData = (LPSTR)HeapAlloc(GetProcessHeap(), 0, dwSize + 1);
+    if (!pszData)
+    {
+        CloseHandle(hFile);
+        return;
+    }
+    if (!ReadFile(hFile, pszData, dwSize, &dwRead, NULL))
+        dwRead = 0;
+    CloseHandle(hFile);
+    pszData[dwRead] = 0;
+
+    /* Line 1: magic */
+    p = pszData;
+    if (strncmp(p, "NOTEPADDARK-SESSION-1\r\n", 23) != 0)
+        goto done;
+    p += 23;
+
+    /* Line 2: file path (UTF-8) */
+    pLine2 = p;
+    p = strstr(pLine2, "\r\n");
+    if (!p) goto done;
+    *p = 0;
+    pLine3 = p + 2;
+
+    /* Line 3: metadata, then the raw text */
+    p = strstr(pLine3, "\r\n");
+    if (!p) goto done;
+    *p = 0;
+    pText = p + 2;
+
+    {
+        LPCSTR q = pLine3;
+        lSelStart   = ParseLong(&q, &bOK); if (!bOK) goto done;
+        lSelEnd     = ParseLong(&q, &bOK); if (!bOK) goto done;
+        lWrap       = ParseLong(&q, &bOK); if (!bOK) goto done;
+        lFontHeight = ParseLong(&q, &bOK); if (!bOK) goto done;
+        lEnc        = ParseLong(&q, &bOK); if (!bOK) goto done;
+        while (*q == ' ' || *q == '\t') q++;
+        MultiByteToWideChar(CP_UTF8, 0, q, -1, szFace, _countof(szFace));
+    }
+    MultiByteToWideChar(CP_UTF8, 0, pLine2, -1, szFile, _countof(szFile));
+
+    /* Apply font (height + face) */
+    if (lFontHeight != 0 && szFace[0])
+    {
+        HFONT hNewFont;
+        Globals.lfFont.lfHeight = lFontHeight;
+        StringCchCopyW(Globals.lfFont.lfFaceName, _countof(Globals.lfFont.lfFaceName), szFace);
+        hNewFont = CreateFontIndirectW(&Globals.lfFont);
+        if (hNewFont)
+        {
+            SendMessageW(Globals.hEdit, WM_SETFONT, (WPARAM)hNewFont, TRUE);
+            if (Globals.hFont) DeleteObject(Globals.hFont);
+            Globals.hFont = hNewFont;
+        }
+    }
+
+    /* Apply word wrap if it differs (recreates the edit control) */
+    if (!!lWrap != !!Globals.bWrapLongLines)
+    {
+        Globals.bWrapLongLines = lWrap ? TRUE : FALSE;
+        EnableMenuItem(Globals.hMenu, CMD_GOTO, (Globals.bWrapLongLines ? MF_GRAYED : MF_ENABLED));
+        DoCreateEditWindow();
+        DoShowHideStatusBar();
+    }
+
+    /* Restore text */
+    cchText = MultiByteToWideChar(CP_UTF8, 0, pText, -1, NULL, 0);
+    if (cchText > 0)
+    {
+        pszText = (LPWSTR)HeapAlloc(GetProcessHeap(), 0, cchText * sizeof(WCHAR));
+        if (pszText)
+        {
+            MultiByteToWideChar(CP_UTF8, 0, pText, -1, pszText, cchText);
+            SetWindowTextW(Globals.hEdit, pszText);
+            HeapFree(GetProcessHeap(), 0, pszText);
+        }
+    }
+
+    Globals.encFile = (ENCODING)lEnc;
+    if (szFile[0])
+        SetFileName(szFile);
+    UpdateWindowCaption(TRUE);
+    if (cchText > 1)
+        SendMessageW(Globals.hEdit, EM_SETMODIFY, TRUE, 0);
+    UpdateWindowCaption(FALSE);
+
+    if (lSelStart < 0) lSelStart = 0;
+    if (lSelEnd < lSelStart) lSelEnd = lSelStart;
+    SendMessageW(Globals.hEdit, EM_SETSEL, (WPARAM)lSelStart, (LPARAM)lSelEnd);
+    SendMessageW(Globals.hEdit, EM_SCROLLCARET, 0, 0);
+    NOTEPAD_EnableSearchMenu();
+    DIALOG_StatusBarUpdateCaretPos();
+
+done:
+    HeapFree(GetProcessHeap(), 0, pszData);
+}
+
+/***********************************************************************
  * Enable/disable items on the menu based on control state
  */
 static VOID NOTEPAD_InitMenuPopup(HMENU menu, LPARAM index)
@@ -293,6 +572,32 @@ static VOID NOTEPAD_InitMenuPopup(HMENU menu, LPARAM index)
 
 LRESULT CALLBACK EDIT_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    /* NotepadDark: Ctrl+mouse wheel zooms the editor font.
+     * Without Ctrl the wheel falls through and scrolls normally. */
+    if (msg == WM_MOUSEWHEEL && (GetKeyState(VK_CONTROL) & 0x8000))
+    {
+        INT iDelta = GET_WHEEL_DELTA_WPARAM(wParam);
+        LONG lPx = Globals.lfFont.lfHeight;
+        HFONT hNewFont;
+
+        if (lPx < 0) lPx = -lPx;
+        if (lPx == 0) lPx = 14;
+        lPx += (iDelta > 0) ? 2 : -2;
+        if (lPx < 8) lPx = 8;
+        if (lPx > 96) lPx = 96;
+        Globals.lfFont.lfHeight = -lPx; /* negative = character height in px */
+
+        hNewFont = CreateFontIndirectW(&Globals.lfFont);
+        if (hNewFont)
+        {
+            SendMessageW(hWnd, WM_SETFONT, (WPARAM)hNewFont, TRUE);
+            if (Globals.hFont) DeleteObject(Globals.hFont);
+            Globals.hFont = hNewFont;
+        }
+        NOTEPAD_SaveSession(); /* persist the new size */
+        return 0;
+    }
+
     switch (msg)
     {
         case WM_KEYDOWN:
@@ -336,32 +641,70 @@ NOTEPAD_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         Globals.hMainWnd = hWnd;
         Globals.hMenu = GetMenu(hWnd);
 
+        /* NotepadDark: dark theme setup */
+        if (!s_hDarkBrush)
+            s_hDarkBrush = CreateSolidBrush(DARK_BG_COLOR);
+        ApplyDarkTitleBar(hWnd);
+
         DragAcceptFiles(hWnd, TRUE); /* Accept Drag & Drop */
 
         /* Create controls */
         DoCreateEditWindow();
         DoShowHideStatusBar();
+        if (Globals.hStatusBar)
+            SendMessageW(Globals.hStatusBar, SB_SETBKCOLOR, 0, DARK_BG_COLOR);
 
         DIALOG_FileNew(); /* Initialize file info */
+
+        /* NotepadDark: restore the previous session (text, file, cursor,
+         * wrap, font). A command-line file, if any, is opened afterwards
+         * by HandleCommandLine and overrides this restore. */
+        NOTEPAD_LoadSession();
 
         // For now, the "Help" dialog is disabled due to the lack of HTML Help support
         EnableMenuItem(Globals.hMenu, CMD_HELP_CONTENTS, MF_BYCOMMAND | MF_GRAYED);
         break;
 
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORSTATIC:
+        /* NotepadDark: dark editor (and any static) colors */
+        SetTextColor((HDC)wParam, DARK_TEXT_COLOR);
+        SetBkColor((HDC)wParam, DARK_BG_COLOR);
+        if (!s_hDarkBrush)
+            s_hDarkBrush = CreateSolidBrush(DARK_BG_COLOR);
+        return (LRESULT)s_hDarkBrush;
+
     case WM_COMMAND:
         if (HIWORD(wParam) == EN_CHANGE || HIWORD(wParam) == EN_HSCROLL || HIWORD(wParam) == EN_VSCROLL)
             DIALOG_StatusBarUpdateCaretPos();
         if ((HIWORD(wParam) == EN_CHANGE))
+        {
             NOTEPAD_EnableSearchMenu();
+            /* NotepadDark: debounce-save the session ~500 ms after edits */
+            SetTimer(hWnd, SESSION_TIMER_ID, SESSION_SAVE_MS, NULL);
+        }
         NOTEPAD_MenuCommand(LOWORD(wParam));
+        if (LOWORD(wParam) == CMD_STATUSBAR && Globals.hStatusBar)
+            SendMessageW(Globals.hStatusBar, SB_SETBKCOLOR, 0, DARK_BG_COLOR);
         break;
 
+    case WM_TIMER:
+        if (wParam == SESSION_TIMER_ID)
+        {
+            KillTimer(hWnd, SESSION_TIMER_ID);
+            NOTEPAD_SaveSession();
+            break;
+        }
+        return DefWindowProc(hWnd, msg, wParam, lParam);
+
     case WM_CLOSE:
+        NOTEPAD_SaveSession();
         if (DoCloseFile())
             DestroyWindow(hWnd);
         break;
 
     case WM_QUERYENDSESSION:
+        NOTEPAD_SaveSession();
         if (DoCloseFile()) {
             return 1;
         }
@@ -370,6 +713,8 @@ NOTEPAD_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_DESTROY:
         if (Globals.hFont)
             DeleteObject(Globals.hFont);
+        if (s_hDarkBrush)
+            DeleteObject(s_hDarkBrush);
         if (Globals.hDevMode)
             GlobalFree(Globals.hDevMode);
         if (Globals.hDevNames)
@@ -420,6 +765,7 @@ NOTEPAD_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         DragQueryFile(hDrop, 0, szFileName, _countof(szFileName));
         DragFinish(hDrop);
         DoOpenFile(szFileName);
+        NOTEPAD_SaveSession();
         break;
     }
 
