@@ -310,27 +310,10 @@ static BOOL DoSaveFile(VOID)
  */
 BOOL DoCloseFile(VOID)
 {
-    int nResult;
-
-    if (SendMessage(Globals.hEdit, EM_GETMODIFY, 0, 0))
-    {
-        /* prompt user to save changes */
-        nResult = AlertFileNotSaved(Globals.szFileName);
-        switch (nResult)
-        {
-            case IDYES:
-                if(!DIALOG_FileSave())
-                    return FALSE;
-                break;
-
-            case IDNO:
-                break;
-
-            case IDCANCEL:
-            default:
-                return FALSE;
-        }
-    }
+    /* NotepadDark: never prompt to save. The current contents are kept
+     * in the session file (see NOTEPAD_SaveSession in main.c) and are
+     * restored on the next start, like Notepad++ session snapshots. */
+    (void)AlertFileNotSaved;
 
     SetFileName(empty_str);
     UpdateWindowCaption(TRUE);
