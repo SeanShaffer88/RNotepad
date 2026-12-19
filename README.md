@@ -69,3 +69,45 @@ Tested on RosBE, Visual Studio 2015, and Visual Studio 2019.
 ## License
 
 - LGPL 2.1 and later
+
+### Session recovery (NotepadDark fork)
+
+- Close normally to reopen the primary window's current document, including
+  unsaved text, its path, selection, encoding, and line-ending choice. A timed
+  checkpoint also runs about 500 ms after the first edit since the last
+  checkpoint. Closing requests a fresh checkpoint.
+- **New** and **Open** save displaced edits as separate UTF-8 text drafts.
+  **File > Open recovery folder** shows those drafts. Open the draft and use
+  **Save As** to recover it under the name you want. The actual document is
+  unchanged unless you explicitly save it. A draft does not keep the original
+  filename, selection, or on-disk encoding.
+- The first window owns the session. Additional windows save their unsaved
+  text as independent drafts in the same recovery folder; they do not
+  overwrite the first window's session or reopen automatically.
+- Recovery lives next to the executable when that directory is writable,
+  otherwise under %APPDATA%\NotepadDark. A damaged session is left untouched
+  and new edits go to drafts instead. Drafts are not removed automatically.
+  Recovery is local plain text, not encrypted; remove drafts you no longer
+  need, and do not use it for sensitive notes on a shared profile or drive.
+- A failed draft write keeps the current document open. If a crash happens
+  before a checkpoint succeeds, edits since the previous checkpoint may be
+  lost. The 64 MiB snapshot limit, storage problems, forced shutdown and
+  power loss can also prevent recovery. Recovery is not a backup.
+
+### Test the recovery candidate
+
+Build a **separate** Windows x64 configuration with
+`-DRNOTEPAD_ISOLATED=ON`. This configuration omits the real registry and
+Recent Documents integration and uses only the executable's directory for
+its session. Do not distribute it as a normal build. Run:
+
+```powershell
+python tests/windows_session_smoke.py build-test/notepad.exe --work-dir E:/DevWork/RNotepad-Session-Evidence
+```
+
+The test uses invented documents, a new Windows desktop and copied test
+executables. It exercises Win32 editor messages, New, File > Open and command-line Open,
+Close, reopen, process kill, concurrent windows, blocked writes, corrupt
+sessions, and version-1 compatibility. It leaves its scratch evidence in
+the requested folder. It does not simulate power loss, failed hardware,
+forced OS shutdown, or mouse/keyboard accessibility.

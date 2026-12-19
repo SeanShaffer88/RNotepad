@@ -14,6 +14,8 @@
 #include <shlobj.h>
 #include <strsafe.h>
 #include <commctrl.h>
+#include <errno.h>
+#include <objbase.h>
 
 NOTEPAD_GLOBALS Globals;
 static ATOM aFINDMSGSTRING;
@@ -24,7 +26,13 @@ static ATOM aFINDMSGSTRING;
 #define SESSION_TIMER_ID 1
 #define SESSION_SAVE_MS  500
 static HBRUSH s_hDarkBrush = NULL;
-static VOID NOTEPAD_SaveSession(VOID);
+#define CMD_RECOVERY_FOLDER 0x109
+static BOOL NOTEPAD_SaveSession(VOID);
+static VOID OpenRecoveryFolder(VOID);
+static BOOL s_sessionTimerPending;
+static WCHAR s_sessionPath[MAX_PATH], s_recoveryDir[MAX_PATH];
+static HANDLE s_sessionLock = INVALID_HANDLE_VALUE;
+static BOOL s_secondaryWindow;
 
 VOID NOTEPAD_EnableSearchMenu()
 {
@@ -46,8 +54,10 @@ VOID SetFileName(LPCTSTR szFileName)
     Globals.szFileTitle[0] = 0;
     GetFileTitle(szFileName, Globals.szFileTitle, _countof(Globals.szFileTitle));
 
+    #ifndef RNOTEPAD_ISOLATED
     if (szFileName && szFileName[0])
         SHAddToRecentDocs(SHARD_PATHW, szFileName);
+#endif
 }
 
 /***********************************************************************
@@ -59,13 +69,14 @@ static int NOTEPAD_MenuCommand(WPARAM wParam)
 {
     switch (wParam)
     {
-    case CMD_NEW:        DIALOG_FileNew(); break;
+    case CMD_NEW:        DIALOG_FileNew(); NOTEPAD_SaveSession(); break;
     case CMD_NEW_WINDOW: DIALOG_FileNewWindow(); break;
     case CMD_OPEN:       DIALOG_FileOpen(); NOTEPAD_SaveSession(); break;
     case CMD_SAVE:       DIALOG_FileSave(); NOTEPAD_SaveSession(); break;
     case CMD_SAVE_AS:    DIALOG_FileSaveAs(); NOTEPAD_SaveSession(); break;
     case CMD_PRINT:      DIALOG_FilePrint(); break;
     case CMD_PAGE_SETUP: DIALOG_FilePageSetup(); break;
+    case CMD_RECOVERY_FOLDER: OpenRecoveryFolder(); break;
     case CMD_EXIT:       DIALOG_FileExit(); break;
 
     case CMD_UNDO:       DIALOG_EditUndo(); break;
@@ -300,168 +311,304 @@ static VOID ApplyDarkTitleBar(HWND hWnd)
 /***********************************************************************
  * NotepadDark: session persistence (Notepad++ style).
  *
- * Session file format (all header lines are UTF-8, CRLF terminated):
- *   line 1: NOTEPADDARK-SESSION-1
+ * Version 2 session (header lines are UTF-8, CRLF terminated):
+ *   line 1: NOTEPADDARK-SESSION-2
  *   line 2: current file path (may be empty for untitled)
- *   line 3: selStart selEnd wrap fontHeight encoding fontFaceName
- *   rest:   the editor text, raw UTF-8
+ *   line 3: selStart selEnd wrap fontHeight encoding eol dirty textBytes fontFaceName
+ *   rest:   exactly textBytes of editor text in UTF-8
+ * Version 1 omitted eol, dirty and textBytes.
  */
-static BOOL GetSessionPath(LPWSTR szPath, DWORD cchPath)
+/* The lock file is never deleted: the OS releases the exclusive handle when
+ * a process exits or crashes. A second editor gets an independent draft. */
+static BOOL InitSessionDirectory(LPCWSTR dir)
 {
-    static WCHAR s_szSessionPath[MAX_PATH] = L"";
-    WCHAR szDir[MAX_PATH];
-    LPWSTR pSlash;
-    HANDLE hFile;
+    WCHAR lock[MAX_PATH];
+    DWORD attributes;
+    if (FAILED(StringCchPrintfW(s_sessionPath, _countof(s_sessionPath), L"%s\\session", dir)) ||
+        FAILED(StringCchPrintfW(lock, _countof(lock), L"%s\\session.lock", dir)) ||
+        FAILED(StringCchPrintfW(s_recoveryDir, _countof(s_recoveryDir), L"%s\\Recovery", dir)))
+        return FALSE;
 
-    if (s_szSessionPath[0])
-    {
-        StringCchCopyW(szPath, cchPath, s_szSessionPath);
-        return TRUE;
-    }
-
-    /* First choice: a file named "session" next to the exe */
-    if (GetModuleFileNameW(NULL, szDir, _countof(szDir)))
-    {
-        pSlash = wcsrchr(szDir, L'\\');
-        if (pSlash)
-        {
-            *pSlash = 0;
-            StringCchPrintfW(s_szSessionPath, _countof(s_szSessionPath), L"%s\\session", szDir);
-            hFile = CreateFileW(s_szSessionPath, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+    s_sessionLock = CreateFileW(lock, GENERIC_WRITE, 0, NULL,
                                 OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-            if (hFile != INVALID_HANDLE_VALUE)
-            {
-                CloseHandle(hFile);
-                StringCchCopyW(szPath, cchPath, s_szSessionPath);
-                return TRUE;
-            }
-            s_szSessionPath[0] = 0;
-        }
-    }
-
-    /* Fallback: %APPDATA%\NotepadDark\session */
-    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, szDir)))
+    if (s_sessionLock != INVALID_HANDLE_VALUE)
+        return TRUE;
+    if (GetLastError() == ERROR_SHARING_VIOLATION)
     {
-        StringCchPrintfW(s_szSessionPath, _countof(s_szSessionPath), L"%s\\NotepadDark", szDir);
-        CreateDirectoryW(s_szSessionPath, NULL);
-        StringCchCatW(s_szSessionPath, _countof(s_szSessionPath), L"\\session");
-        StringCchCopyW(szPath, cchPath, s_szSessionPath);
+        s_secondaryWindow = TRUE;
+        s_sessionPath[0] = 0;
         return TRUE;
     }
-
+    attributes = GetFileAttributesW(s_sessionPath);
+    if (attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+    {
+        /* Keep a readable portable session visible, even if it is read-only.
+         * Saving will report failure instead of silently switching locations. */
+        return TRUE;
+    }
     return FALSE;
 }
 
-static VOID NOTEPAD_SaveSession(VOID)
+static VOID InitializeSession(VOID)
 {
-    WCHAR szPath[MAX_PATH];
-    WCHAR szHeader[1024];
-    DWORD dwSelStart = 0, dwSelEnd = 0;
-    INT cchText, cbHeader, cbText;
-    LPWSTR pszText = NULL;
-    LPSTR pszUtf8 = NULL, pszHeaderUtf8 = NULL;
-    HANDLE hFile;
-    DWORD dwWritten;
-
-    if (!Globals.hEdit || !GetSessionPath(szPath, _countof(szPath)))
-        return;
-
-    cchText = GetWindowTextLengthW(Globals.hEdit);
-    pszText = (LPWSTR)HeapAlloc(GetProcessHeap(), 0, (cchText + 1) * sizeof(WCHAR));
-    if (!pszText)
-        return;
-    GetWindowTextW(Globals.hEdit, pszText, cchText + 1);
-    SendMessageW(Globals.hEdit, EM_GETSEL, (WPARAM)&dwSelStart, (LPARAM)&dwSelEnd);
-
-    StringCchPrintfW(szHeader, _countof(szHeader),
-                     L"NOTEPADDARK-SESSION-1\r\n%s\r\n%lu %lu %d %ld %d %s\r\n",
-                     Globals.szFileName,
-                     (unsigned long)dwSelStart, (unsigned long)dwSelEnd,
-                     Globals.bWrapLongLines ? 1 : 0,
-                     (long)Globals.lfFont.lfHeight,
-                     (int)Globals.encFile,
-                     Globals.lfFont.lfFaceName);
-
-    cbHeader = WideCharToMultiByte(CP_UTF8, 0, szHeader, -1, NULL, 0, NULL, NULL);
-    cbText = WideCharToMultiByte(CP_UTF8, 0, pszText, cchText, NULL, 0, NULL, NULL);
-    pszHeaderUtf8 = (LPSTR)HeapAlloc(GetProcessHeap(), 0, cbHeader + 1);
-    pszUtf8 = (LPSTR)HeapAlloc(GetProcessHeap(), 0, cbText + 1);
-    if (pszHeaderUtf8 && pszUtf8)
+    WCHAR dir[MAX_PATH];
+#ifndef RNOTEPAD_ISOLATED
+    WCHAR appdata[MAX_PATH];
+#endif
+    LPWSTR slash;
+    DWORD n = GetModuleFileNameW(NULL, dir, _countof(dir));
+    if (n && n < _countof(dir) && (slash = wcsrchr(dir, L'\\')))
     {
-        WideCharToMultiByte(CP_UTF8, 0, szHeader, -1, pszHeaderUtf8, cbHeader, NULL, NULL);
-        WideCharToMultiByte(CP_UTF8, 0, pszText, cchText, pszUtf8, cbText, NULL, NULL);
-
-        hFile = CreateFileW(szPath, GENERIC_WRITE, FILE_SHARE_READ, NULL,
-                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (hFile != INVALID_HANDLE_VALUE)
-        {
-            WriteFile(hFile, pszHeaderUtf8, cbHeader - 1, &dwWritten, NULL);
-            if (cbText > 0)
-                WriteFile(hFile, pszUtf8, cbText, &dwWritten, NULL);
-            CloseHandle(hFile);
-        }
+        *slash = 0;
+        if (InitSessionDirectory(dir))
+            return;
     }
 
-    if (pszHeaderUtf8) HeapFree(GetProcessHeap(), 0, pszHeaderUtf8);
-    if (pszUtf8) HeapFree(GetProcessHeap(), 0, pszUtf8);
-    HeapFree(GetProcessHeap(), 0, pszText);
+#ifndef RNOTEPAD_ISOLATED
+    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, appdata)) &&
+        SUCCEEDED(StringCchPrintfW(dir, _countof(dir), L"%s\\NotepadDark", appdata)))
+    {
+        CreateDirectoryW(dir, NULL);
+        if (InitSessionDirectory(dir))
+            return;
+    }
+#endif
+    s_sessionPath[0] = s_recoveryDir[0] = 0;
+}
+
+static BOOL EnsureRecoveryFolder(VOID)
+{
+    DWORD attributes;
+    if (!s_recoveryDir[0])
+        return FALSE;
+    if (CreateDirectoryW(s_recoveryDir, NULL))
+        return TRUE;
+    attributes = GetFileAttributesW(s_recoveryDir);
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static VOID OpenRecoveryFolder(VOID)
+{
+    if (!EnsureRecoveryFolder() ||
+        (INT_PTR)ShellExecuteW(Globals.hMainWnd, L"open", s_recoveryDir, NULL, NULL, SW_SHOWNORMAL) <= 32)
+        MessageBoxW(Globals.hMainWnd, L"Could not open the recovery folder.",
+                    L"NotepadDark recovery", MB_OK | MB_ICONWARNING);
+}
+
+static BOOL CreateDraftPath(LPWSTR path, SIZE_T count)
+{
+    WCHAR id[40];
+    GUID guid;
+    if (!EnsureRecoveryFolder() || FAILED(CoCreateGuid(&guid)) ||
+        !StringFromGUID2(&guid, id, _countof(id)))
+        return FALSE;
+    return SUCCEEDED(StringCchPrintfW(path, count, L"%s\\Draft-%s.txt", s_recoveryDir, id));
+}
+
+static BOOL WriteAll(HANDLE file, LPCVOID data, DWORD size)
+{
+    DWORD written;
+    return !size || (WriteFile(file, data, size, &written, NULL) && written == size);
+}
+
+/* Write and flush a same-directory stage, then publish it in one rename.
+ * The previously published snapshot is never truncated on error. */
+static BOOL PublishSnapshot(LPCWSTR target, LPCSTR header, DWORD headerSize,
+                            LPCSTR body, DWORD bodySize, BOOL replace)
+{
+    WCHAR dir[MAX_PATH], stage[MAX_PATH];
+    LPWSTR slash;
+    HANDLE file;
+    BOOL ok = FALSE;
+    if (FAILED(StringCchCopyW(dir, _countof(dir), target)) || !(slash = wcsrchr(dir, L'\\')))
+        return FALSE;
+    *slash = 0;
+    if (!GetTempFileNameW(dir, L"npr", 0, stage))
+        return FALSE;
+    file = CreateFileW(stage, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file != INVALID_HANDLE_VALUE)
+    {
+        ok = WriteAll(file, header, headerSize) && WriteAll(file, body, bodySize) &&
+             FlushFileBuffers(file);
+        ok = CloseHandle(file) && ok;
+        if (ok)
+            ok = MoveFileExW(stage, target, (replace ? MOVEFILE_REPLACE_EXISTING : 0) |
+                                          MOVEFILE_WRITE_THROUGH);
+    }
+    if (!ok)
+        DeleteFileW(stage);
+    return ok;
+}
+
+#define MAX_SESSION_BYTES (64 * 1024 * 1024)
+#define SESSION_MAGIC_V1 "NOTEPADDARK-SESSION-1\r\n"
+#define SESSION_MAGIC_V2 "NOTEPADDARK-SESSION-2\r\n"
+
+static BOOL SaveEditorSnapshot(LPCWSTR target, BOOL plain, BOOL replace)
+{
+    WCHAR header[1024];
+    CHAR headerUtf8[4096];
+    DWORD selStart = 0, selEnd = 0;
+    INT chars, bytes, headerBytes = 0;
+    LPWSTR text;
+    LPSTR utf8 = NULL;
+    BOOL ok = FALSE;
+
+    if (!Globals.hEdit || !target[0])
+        return FALSE;
+    chars = GetWindowTextLengthW(Globals.hEdit);
+    if (chars > MAX_SESSION_BYTES)
+        return FALSE;
+    text = (LPWSTR)HeapAlloc(GetProcessHeap(), 0, ((SIZE_T)chars + 1) * sizeof(WCHAR));
+    if (!text)
+        return FALSE;
+    if (GetWindowTextW(Globals.hEdit, text, chars + 1) != chars)
+        goto done;
+
+    bytes = chars ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, chars, NULL, 0, NULL, NULL) : 0;
+    if (chars && !bytes)
+        goto done;
+
+    if (!plain)
+    {
+        SendMessageW(Globals.hEdit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
+        if (FAILED(StringCchPrintfW(header, _countof(header),
+                    L"NOTEPADDARK-SESSION-2\r\n%s\r\n%lu %lu %d %ld %d %d %d %d %s\r\n",
+                    Globals.szFileName, (unsigned long)selStart, (unsigned long)selEnd,
+                    !!Globals.bWrapLongLines, (long)Globals.lfFont.lfHeight,
+                    (int)Globals.encFile, (int)Globals.iEoln,
+                    !!SendMessageW(Globals.hEdit, EM_GETMODIFY, 0, 0), bytes, Globals.lfFont.lfFaceName)))
+            goto done;
+        headerBytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, header, -1,
+                                         headerUtf8, sizeof(headerUtf8), NULL, NULL);
+        if (!headerBytes)
+            goto done;
+        --headerBytes;
+    }
+    else
+    {
+        /* UTF-8 BOM keeps plain-text drafts portable across Windows editors. */
+        CopyMemory(headerUtf8, "\xef\xbb\xbf", 3);
+        headerBytes = 3;
+    }
+
+    if (bytes > MAX_SESSION_BYTES - headerBytes)
+        goto done;
+    if (bytes)
+    {
+        utf8 = (LPSTR)HeapAlloc(GetProcessHeap(), 0, bytes);
+        if (!utf8 || WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, chars,
+                                        utf8, bytes, NULL, NULL) != bytes)
+            goto done;
+    }
+    ok = PublishSnapshot(target, headerUtf8, headerBytes, utf8, bytes, replace);
+
+done:
+    if (utf8) HeapFree(GetProcessHeap(), 0, utf8);
+    HeapFree(GetProcessHeap(), 0, text);
+    return ok;
+}
+
+static BOOL NOTEPAD_SaveSession(VOID)
+{
+    if (s_secondaryWindow)
+    {
+        if (!SendMessageW(Globals.hEdit, EM_GETMODIFY, 0, 0))
+        {
+            /* A former dirty snapshot is kept as a recoverable draft. */
+            s_sessionPath[0] = 0;
+            return TRUE;
+        }
+        if (!s_sessionPath[0] && !CreateDraftPath(s_sessionPath, _countof(s_sessionPath)))
+            return FALSE;
+    }
+    else if (s_sessionLock == INVALID_HANDLE_VALUE)
+        return FALSE;
+
+    return SaveEditorSnapshot(s_sessionPath, s_secondaryWindow, TRUE);
+}
+
+static VOID ShowRecoveryWriteError(VOID)
+{
+    MessageBoxW(Globals.hMainWnd,
+               L"Could not save a recovery copy. Your edits are still open. "
+               L"Use Save As to save them somewhere writable before trying again.",
+               L"NotepadDark recovery", MB_OK | MB_ICONWARNING);
+}
+
+BOOL NOTEPAD_KeepEditsBeforeReplacing(VOID)
+{
+    WCHAR draft[MAX_PATH];
+    if (!SendMessageW(Globals.hEdit, EM_GETMODIFY, 0, 0))
+        return TRUE;
+    if (s_secondaryWindow && NOTEPAD_SaveSession())
+    {
+        s_sessionPath[0] = 0;
+        return TRUE;
+    }
+    if (!s_secondaryWindow && CreateDraftPath(draft, _countof(draft)) &&
+        SaveEditorSnapshot(draft, TRUE, FALSE))
+        return TRUE;
+
+    ShowRecoveryWriteError();
+    return FALSE;
 }
 
 static LONG ParseLong(LPCSTR *pp, BOOL *pbOK)
 {
     LPCSTR p = *pp;
-    LONG sign = 1, value = 0;
-    BOOL bAny = FALSE;
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p == '-') { sign = -1; p++; }
-    while (*p >= '0' && *p <= '9') { value = value * 10 + (*p - '0'); bAny = TRUE; p++; }
-    *pp = p;
-    *pbOK = bAny;
-    return sign * value;
+    CHAR *end;
+    LONG value;
+    errno = 0;
+    value = strtol(p, &end, 10);
+    *pbOK = end != p && errno != ERANGE && (*end == ' ' || *end == '\\t' || !*end);
+    *pp = end;
+    return value;
 }
 
-static VOID NOTEPAD_LoadSession(VOID)
+static BOOL NOTEPAD_LoadSession(VOID)
 {
-    WCHAR szPath[MAX_PATH];
     HANDLE hFile;
+    LARGE_INTEGER size;
     DWORD dwSize, dwRead;
     LPSTR pszData = NULL, p, pLine2, pLine3, pText;
-    LONG lSelStart, lSelEnd, lWrap, lFontHeight, lEnc;
-    BOOL bOK;
+    LONG lSelStart, lSelEnd, lWrap, lFontHeight, lEnc, lEoln = EOLN_CRLF, lDirty = 1, lBodyBytes = 0;
+    BOOL bOK, loaded = FALSE, version2;
     WCHAR szFile[MAX_PATH];
     WCHAR szFace[LF_FACESIZE];
     LPWSTR pszText = NULL;
     INT cchText;
 
-    if (!Globals.hEdit || !GetSessionPath(szPath, _countof(szPath)))
-        return;
+    if (s_secondaryWindow || !s_sessionPath[0])
+        return TRUE;
 
-    hFile = CreateFileW(szPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+    hFile = CreateFileW(s_sessionPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hFile == INVALID_HANDLE_VALUE)
-        return;
-    dwSize = GetFileSize(hFile, NULL);
-    if (dwSize == INVALID_FILE_SIZE || dwSize < 24)
+        return GetLastError() == ERROR_FILE_NOT_FOUND;
+    if (!GetFileSizeEx(hFile, &size) || size.QuadPart < 24 || size.QuadPart > MAX_SESSION_BYTES)
     {
         CloseHandle(hFile);
-        return;
+        return FALSE;
     }
-    pszData = (LPSTR)HeapAlloc(GetProcessHeap(), 0, dwSize + 1);
+    dwSize = (DWORD)size.QuadPart;
+    pszData = (LPSTR)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)dwSize + 1);
     if (!pszData)
     {
         CloseHandle(hFile);
-        return;
+        return FALSE;
     }
-    if (!ReadFile(hFile, pszData, dwSize, &dwRead, NULL))
+    if (!ReadFile(hFile, pszData, dwSize, &dwRead, NULL) || dwRead != dwSize)
         dwRead = 0;
     CloseHandle(hFile);
+    if (!dwRead || memchr(pszData, 0, dwRead))
+        goto done;
     pszData[dwRead] = 0;
 
-    /* Line 1: magic */
-    p = pszData;
-    if (strncmp(p, "NOTEPADDARK-SESSION-1\r\n", 23) != 0)
+    version2 = memcmp(pszData, SESSION_MAGIC_V2, sizeof(SESSION_MAGIC_V2) - 1) == 0;
+    if (!version2 && memcmp(pszData, SESSION_MAGIC_V1, sizeof(SESSION_MAGIC_V1) - 1) != 0)
         goto done;
-    p += 23;
+    p = pszData + sizeof(SESSION_MAGIC_V1) - 1;
 
     /* Line 2: file path (UTF-8) */
     pLine2 = p;
@@ -483,10 +630,31 @@ static VOID NOTEPAD_LoadSession(VOID)
         lWrap       = ParseLong(&q, &bOK); if (!bOK) goto done;
         lFontHeight = ParseLong(&q, &bOK); if (!bOK) goto done;
         lEnc        = ParseLong(&q, &bOK); if (!bOK) goto done;
-        while (*q == ' ' || *q == '\t') q++;
-        MultiByteToWideChar(CP_UTF8, 0, q, -1, szFace, _countof(szFace));
+        if (version2)
+        {
+            lEoln = ParseLong(&q, &bOK); if (!bOK) goto done;
+            lDirty = ParseLong(&q, &bOK); if (!bOK) goto done;
+            lBodyBytes = ParseLong(&q, &bOK); if (!bOK) goto done;
+            if (lBodyBytes < 0 || (SIZE_T)lBodyBytes != dwRead - (pText - pszData))
+                goto done;
+        }
+        if (lEnc < ENCODING_ANSI || lEnc > ENCODING_UTF8BOM ||
+            lEoln < EOLN_CRLF || lEoln > EOLN_CR ||
+            lWrap < 0 || lWrap > 1 || lDirty < 0 || lDirty > 1 ||
+            lFontHeight < -2048 || lFontHeight > 2048)
+            goto done;
+        while (*q == ' ' || *q == '\\t') q++;
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, q, -1, szFace, _countof(szFace)))
+            goto done;
     }
-    MultiByteToWideChar(CP_UTF8, 0, pLine2, -1, szFile, _countof(szFile));
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, pLine2, -1, szFile, _countof(szFile)))
+        goto done;
+    cchText = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, pText, -1, NULL, 0);
+    if (!cchText)
+        goto done;
+    pszText = (LPWSTR)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)cchText * sizeof(WCHAR));
+    if (!pszText || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, pText, -1, pszText, cchText) != cchText)
+        goto done;
 
     /* Apply font (height + face) */
     if (lFontHeight != 0 && szFace[0])
@@ -512,25 +680,15 @@ static VOID NOTEPAD_LoadSession(VOID)
         DoShowHideStatusBar();
     }
 
-    /* Restore text */
-    cchText = MultiByteToWideChar(CP_UTF8, 0, pText, -1, NULL, 0);
-    if (cchText > 0)
-    {
-        pszText = (LPWSTR)HeapAlloc(GetProcessHeap(), 0, cchText * sizeof(WCHAR));
-        if (pszText)
-        {
-            MultiByteToWideChar(CP_UTF8, 0, pText, -1, pszText, cchText);
-            SetWindowTextW(Globals.hEdit, pszText);
-            HeapFree(GetProcessHeap(), 0, pszText);
-        }
-    }
+    if (!SetWindowTextW(Globals.hEdit, pszText))
+        goto done;
 
     Globals.encFile = (ENCODING)lEnc;
+    Globals.iEoln = (EOLN)lEoln;
     if (szFile[0])
         SetFileName(szFile);
     UpdateWindowCaption(TRUE);
-    if (cchText > 1)
-        SendMessageW(Globals.hEdit, EM_SETMODIFY, TRUE, 0);
+    SendMessageW(Globals.hEdit, EM_SETMODIFY, version2 ? lDirty : (cchText > 1 || szFile[0]), 0);
     UpdateWindowCaption(FALSE);
 
     if (lSelStart < 0) lSelStart = 0;
@@ -540,8 +698,13 @@ static VOID NOTEPAD_LoadSession(VOID)
     NOTEPAD_EnableSearchMenu();
     DIALOG_StatusBarUpdateCaretPos();
 
+    DIALOG_StatusBarUpdateAll();
+    loaded = TRUE;
+
 done:
+    if (pszText) HeapFree(GetProcessHeap(), 0, pszText);
     HeapFree(GetProcessHeap(), 0, pszData);
+    return loaded;
 }
 
 /***********************************************************************
@@ -656,10 +819,19 @@ NOTEPAD_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
         DIALOG_FileNew(); /* Initialize file info */
 
-        /* NotepadDark: restore the previous session (text, file, cursor,
-         * wrap, font). A command-line file, if any, is opened afterwards
-         * by HandleCommandLine and overrides this restore. */
-        NOTEPAD_LoadSession();
+        InitializeSession();
+        AppendMenuW(GetSubMenu(Globals.hMenu, 0), MF_SEPARATOR, 0, NULL);
+        AppendMenuW(GetSubMenu(Globals.hMenu, 0), MF_STRING, CMD_RECOVERY_FOLDER,
+                    L"Open recovery folder");
+        if (!NOTEPAD_LoadSession())
+        {
+            s_secondaryWindow = TRUE;
+            s_sessionPath[0] = 0;
+            MessageBoxW(hWnd,
+                        L"The previous session could not be read and has not been changed. "
+                        L"New unsaved edits will go to File > Open recovery folder.",
+                        L"NotepadDark recovery", MB_OK | MB_ICONWARNING);
+        }
 
         // For now, the "Help" dialog is disabled due to the lack of HTML Help support
         EnableMenuItem(Globals.hMenu, CMD_HELP_CONTENTS, MF_BYCOMMAND | MF_GRAYED);
@@ -680,8 +852,9 @@ NOTEPAD_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if ((HIWORD(wParam) == EN_CHANGE))
         {
             NOTEPAD_EnableSearchMenu();
-            /* NotepadDark: debounce-save the session ~500 ms after edits */
-            SetTimer(hWnd, SESSION_TIMER_ID, SESSION_SAVE_MS, NULL);
+            /* Do not postpone the checkpoint indefinitely while typing. */
+            if (!s_sessionTimerPending)
+                s_sessionTimerPending = SetTimer(hWnd, SESSION_TIMER_ID, SESSION_SAVE_MS, NULL) != 0;
         }
         NOTEPAD_MenuCommand(LOWORD(wParam));
         if (LOWORD(wParam) == CMD_STATUSBAR && Globals.hStatusBar)
@@ -692,23 +865,26 @@ NOTEPAD_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (wParam == SESSION_TIMER_ID)
         {
             KillTimer(hWnd, SESSION_TIMER_ID);
+            s_sessionTimerPending = FALSE;
             NOTEPAD_SaveSession();
             break;
         }
         return DefWindowProc(hWnd, msg, wParam, lParam);
 
     case WM_CLOSE:
-        NOTEPAD_SaveSession();
-        if (DoCloseFile())
+        if (NOTEPAD_SaveSession() || !SendMessageW(Globals.hEdit, EM_GETMODIFY, 0, 0))
             DestroyWindow(hWnd);
+        else
+            ShowRecoveryWriteError();
         break;
 
     case WM_QUERYENDSESSION:
-        NOTEPAD_SaveSession();
-        if (DoCloseFile()) {
-            return 1;
-        }
-        break;
+        return NOTEPAD_SaveSession() || !SendMessageW(Globals.hEdit, EM_GETMODIFY, 0, 0);
+
+    case WM_ENDSESSION:
+        if (wParam)
+            NOTEPAD_SaveSession();
+        return 0;
 
     case WM_DESTROY:
         if (Globals.hFont)
@@ -720,7 +896,9 @@ NOTEPAD_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (Globals.hDevNames)
             GlobalFree(Globals.hDevNames);
         SetWindowLongPtr(Globals.hEdit, GWLP_WNDPROC, (LONG_PTR)Globals.EditProc);
+#ifndef RNOTEPAD_ISOLATED
         NOTEPAD_SaveSettingsToRegistry();
+#endif
         PostQuitMessage(0);
         break;
 
@@ -883,8 +1061,18 @@ static BOOL HandleCommandLine(LPTSTR cmdline)
             switch (AlertFileDoesNotExist(file_name))
             {
             case IDYES:
-                DoOpenFile(szPath);
+            {
+                HANDLE file = CreateFileW(szPath, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                                          FILE_ATTRIBUTE_NORMAL, NULL);
+                if (file == INVALID_HANDLE_VALUE)
+                    ShowLastError();
+                else
+                {
+                    CloseHandle(file);
+                    DoOpenFile(szPath);
+                }
                 break;
+            }
 
             case IDNO:
                 break;

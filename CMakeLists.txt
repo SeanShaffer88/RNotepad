@@ -83,8 +83,13 @@ if (NOT MSVC)
     target_link_options(notepad BEFORE PRIVATE -municode)
 endif()
 
+option(RNOTEPAD_ISOLATED "Do not read/write the user's registry, Recent Documents or roaming session (tests only)" OFF)
+if (RNOTEPAD_ISOLATED)
+    target_compile_definitions(notepad PRIVATE RNOTEPAD_ISOLATED)
+endif()
+
 target_include_directories(notepad PRIVATE ./ reactos/)
-target_link_libraries(notepad PRIVATE user32 gdi32 comctl32 comdlg32 advapi32 shell32 msvcrt kernel32)
+target_link_libraries(notepad PRIVATE user32 gdi32 comctl32 comdlg32 advapi32 shell32 msvcrt kernel32 ole32)
 
 if (MSVC)
     # Use wWinMain

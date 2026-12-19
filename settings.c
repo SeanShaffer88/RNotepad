@@ -123,8 +123,12 @@ void NOTEPAD_LoadSettingsFromRegistry(PWINDOWPLACEMENT pWP)
     /* FIXME: Globals.fMLE_is_broken = FALSE; */
 
     /* Open the target registry key */
+#ifdef RNOTEPAD_ISOLATED
+    hKey = NULL;
+#else
     if (RegOpenKey(HKEY_CURRENT_USER, s_szRegistryKey, &hKey) != ERROR_SUCCESS)
         hKey = NULL;
+#endif
 
     /* Load the values from registry */
     if (hKey)
