@@ -89,9 +89,12 @@ if (RNOTEPAD_ISOLATED)
 endif()
 
 target_include_directories(notepad PRIVATE ./ reactos/)
-target_link_libraries(notepad PRIVATE user32 gdi32 comctl32 comdlg32 advapi32 shell32 msvcrt kernel32 ole32)
+target_link_libraries(notepad PRIVATE user32 gdi32 comctl32 comdlg32 advapi32 shell32 kernel32 ole32)
 
 if (MSVC)
+    # The portable executable must launch without a separately installed VC runtime.
+    set_property(TARGET notepad PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
     # Use wWinMain
     target_link_options(notepad PRIVATE "/entry:wWinMainCRTStartup")
 

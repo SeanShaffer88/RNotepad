@@ -1,7 +1,8 @@
 # Release checklist
 
 - Build the **normal** x64 Release target using the README's instructions.
-  Do not distribute an isolated test build.
+  Do not distribute an isolated test build. Verify that the portable binary
+  does not import VCRUNTIME or depend on the VC Redistributable.
 - Package the executable, PORTABLE.txt, and LICENSE.txt:
 
       pwsh -NoProfile -File tools/package-portable.ps1 -Version 1.0.0 -Executable build/notepad.exe -OutputDirectory release-bin

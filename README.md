@@ -1,6 +1,7 @@
 # ![](img/notepad-32x32.png) RNotepad (NotepadDark fork)
 
-This is `"Independent ReactOS Notepad"` from [ReactOS](https://reactos.org/).
+This fork adds a dark editor, Ctrl+mouse-wheel text zoom, and session recovery to
+[Independent ReactOS Notepad](https://github.com/katahiromz/RNotepad).
 
 ![(The screenshot)](img/screenshot.gif)
 

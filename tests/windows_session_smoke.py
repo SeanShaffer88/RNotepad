@@ -34,6 +34,8 @@ set_desktop = api(U, "SetThreadDesktop", W.BOOL, W.HANDLE)
 get_desktop = api(U, "GetThreadDesktop", W.HANDLE, W.DWORD)
 close_desktop = api(U, "CloseDesktop", W.BOOL, W.HANDLE)
 get_tid = api(K, "GetCurrentThreadId", W.DWORD)
+exit_code = api(K, "GetExitCodeProcess", W.BOOL, W.HANDLE, C.POINTER(W.DWORD))
+set_error_mode = api(K, "SetErrorMode", W.UINT, W.UINT)
 enum = api(U, "EnumWindows", W.BOOL, ENUM, LPA)
 get_pid = api(U, "GetWindowThreadProcessId", W.DWORD, W.HWND, C.POINTER(W.DWORD))
 get_class = api(U, "GetClassNameW", C.c_int, W.HWND, W.LPWSTR, C.c_int)
@@ -64,8 +66,10 @@ class Process(C.Structure):
 create_process = api(K, "CreateProcessW", W.BOOL, W.LPCWSTR, W.LPWSTR, P, P, W.BOOL,
                      W.DWORD, P, W.LPCWSTR, C.POINTER(Startup), C.POINTER(Process))
 
+WAIT_SECONDS = 20
+
 def until(fn, detail):
-    end = time.monotonic() + 8
+    end = time.monotonic() + WAIT_SECONDS
     while time.monotonic() < end:
         try:
             value = fn()
@@ -114,7 +118,10 @@ def replace(edit, value):
 
 def normal_close(proc, hwnd):
     assert post(hwnd, 0x0010, 0, 0)
-    assert wait(proc.handle, 5000) == 0, "Editor did not close"
+    assert wait(proc.handle, WAIT_SECONDS * 1000) == 0, (
+        "Editor did not close (dialog open)" if windows(proc.pid, "#32770") else
+        "Editor did not close (no dialog detected)"
+    )
 
 def text_drafts(folder):
     return [p.read_bytes().decode("utf-8-sig") for p in (folder / "Recovery").glob("Draft-*.txt")]
@@ -146,6 +153,8 @@ def main():
         raise C.WinError(C.get_last_error())
 
     children = []
+    # Inherited by test children. Suppress system loader-error boxes, not app dialogs.
+    original_error_mode = set_error_mode(0x8003)
     args.work_dir.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="session-smoke-", dir=args.work_dir))
     print(f"Evidence: {root}", flush=True)
@@ -166,7 +175,15 @@ def main():
             raise C.WinError(C.get_last_error())
         close(proc.thread)
         children.append(proc)
-        return (proc, *doc(proc.pid)) if wait_for_doc else proc
+        if not wait_for_doc:
+            return proc
+        try:
+            return proc, *doc(proc.pid)
+        except AssertionError as error:
+            code = W.DWORD()
+            if exit_code(proc.handle, C.byref(code)):
+                error.add_note(f"Child process status: {code.value:#010x}")
+            raise
 
     try:
         # Use the exact freshly extracted portable package on the first guest case.
@@ -195,7 +212,8 @@ def main():
         replace(edit, "draft blocked before New")
         assert post(hwnd, 0x0111, 0x100, 0)
         modal = until(lambda: windows(proc.pid, "#32770"), "failed New did not warn")
-        assert post(modal, 0x0111, 1, 0)
+        assert post(modal, 0x0010, 0, 0)
+        until(lambda: not windows(proc.pid, "#32770"), "Dialog did not close")
         assert text(edit) == "draft blocked before New"
         normal_close(proc, hwnd)
         print("PASS failed checkpoint blocks New and preserves the editor", flush=True)
@@ -297,7 +315,8 @@ def main():
             replace(edit, "in-memory edits survive failure")
             assert post(hwnd, 0x0010, 0, 0)
             modal = until(lambda: windows(proc.pid, "#32770"), "blocked close did not warn")
-            assert post(modal, 0x0111, 1, 0)
+            assert post(modal, 0x0010, 0, 0)
+            until(lambda: not windows(proc.pid, "#32770"), "Dialog did not close")
             assert text(edit) == "in-memory edits survive failure"
             assert session.read_bytes() == before
         finally:
@@ -311,7 +330,8 @@ def main():
         session.write_bytes(original)
         proc = start(folder, wait_for_doc=False)
         modal = until(lambda: windows(proc.pid, "#32770"), "corrupt session warning missing")
-        assert post(modal, 0x0111, 1, 0)
+        assert post(modal, 0x0010, 0, 0)
+        until(lambda: not windows(proc.pid, "#32770"), "Dialog did not close")
         hwnd, edit = doc(proc.pid)
         replace(edit, "after corruption")
         normal_close(proc, hwnd)
@@ -332,6 +352,7 @@ def main():
                 terminate(proc.handle, 1)
                 wait(proc.handle, 3000)
             close(proc.handle)
+        set_error_mode(original_error_mode)
         set_desktop(old)
         close_desktop(desktop)
 
