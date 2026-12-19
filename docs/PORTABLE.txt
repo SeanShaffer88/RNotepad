@@ -1,0 +1,22 @@
+RNotepad (NotepadDark fork) -- Windows 11 x64
+============================================
+
+Extract the ZIP to a folder you can write to. Double-click notepad.exe.
+No setup, administrator access, file associations, or Windows Notepad
+replacement is required. This build is unsigned.
+
+File > Open recovery folder opens independent unsaved drafts. The first
+editor window restores its last session. More windows keep separate drafts.
+Your original documents are not changed by recovery. Keep recovery files
+private; they are plain text. Back them up before replacing the program
+folder. Recovery is not a backup and cannot save changes made since the
+last successful checkpoint during a crash.
+
+This build uses the fork's inherited Microsoft Notepad settings key
+and Windows Recent Documents. It is portable, not zero-footprint.
+
+Source and issue reports:
+  https://github.com/SeanShaffer88/RNotepad
+
+This software contains work from ReactOS and Independent ReactOS Notepad.
+See LICENSE.txt for the LGPL terms, version 2.1 or later.

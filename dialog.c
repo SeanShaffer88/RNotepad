@@ -183,7 +183,7 @@ static VOID DIALOG_StatusBarUpdateEncoding(VOID)
     SendMessageW(Globals.hStatusBar, SB_SETTEXTW, SBPART_ENCODING, (LPARAM)szText);
 }
 
-static VOID DIALOG_StatusBarUpdateAll(VOID)
+VOID DIALOG_StatusBarUpdateAll(VOID)
 {
     DIALOG_StatusBarUpdateCaretPos();
     DIALOG_StatusBarUpdateLineEndings();
@@ -214,17 +214,6 @@ int DIALOG_StringMsgBox(HWND hParent, int formatId, LPCTSTR szString, DWORD dwFl
 static void AlertFileNotFound(LPCTSTR szFileName)
 {
     DIALOG_StringMsgBox(Globals.hMainWnd, STRING_NOTFOUND, szFileName, MB_ICONEXCLAMATION | MB_OK);
-}
-
-static int AlertFileNotSaved(LPCTSTR szFileName)
-{
-    TCHAR szUntitled[MAX_STRING_LEN];
-
-    LoadString(Globals.hInstance, STRING_UNTITLED, szUntitled, _countof(szUntitled));
-
-    return DIALOG_StringMsgBox(Globals.hMainWnd, STRING_NOTSAVED,
-                               szFileName[0] ? szFileName : szUntitled,
-                               MB_ICONQUESTION | MB_YESNOCANCEL);
 }
 
 /**
@@ -303,39 +292,17 @@ static BOOL DoSaveFile(VOID)
     return bRet;
 }
 
-/**
- * Returns:
- *   TRUE  - User agreed to close (both save/don't save)
- *   FALSE - User cancelled close by selecting "Cancel"
- */
-BOOL DoCloseFile(VOID)
-{
-    /* NotepadDark: never prompt to save. The current contents are kept
-     * in the session file (see NOTEPAD_SaveSession in main.c) and are
-     * restored on the next start, like Notepad++ session snapshots. */
-    (void)AlertFileNotSaved;
-
-    SetFileName(empty_str);
-    UpdateWindowCaption(TRUE);
-
-    return TRUE;
-}
-
 VOID DoOpenFile(LPCTSTR szFileName)
 {
     HANDLE hFile;
     TCHAR log[5];
     HLOCAL hOldLocal, hNewLocal;
-
-    /* Close any files and prompt to save changes */
-    if (!DoCloseFile())
-        return;
+    ENCODING encoding = ENCODING_DEFAULT;
+    EOLN eoln = EOLN_CRLF;
 
     WaitCursor(TRUE);
-    SetWindowText(Globals.hEdit, NULL);
-
     hFile = CreateFile(szFileName, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                       OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hFile == INVALID_HANDLE_VALUE)
     {
         ShowLastError();
@@ -344,12 +311,19 @@ VOID DoOpenFile(LPCTSTR szFileName)
 
     /* To make loading file quicker, we use the internal handle of EDIT control */
     hOldLocal = (HLOCAL)SendMessageW(Globals.hEdit, EM_GETHANDLE, 0, 0);
-    hNewLocal = ReadText(hFile, &Globals.encFile, &Globals.iEoln);
+    hNewLocal = ReadText(hFile, &encoding, &eoln);
     if (!hNewLocal)
     {
         ShowLastError();
         goto done;
     }
+    if (!NOTEPAD_KeepEditsBeforeReplacing())
+    {
+        LocalFree(hNewLocal);
+        goto done;
+    }
+    Globals.encFile = encoding;
+    Globals.iEoln = eoln;
     SendMessageW(Globals.hEdit, EM_SETHANDLE, (WPARAM)hNewLocal, 0);
     LocalFree(hOldLocal);
     /* No need of EM_SETMODIFY and EM_EMPTYUNDOBUFFER here. EM_SETHANDLE does instead. */
@@ -381,14 +355,16 @@ done:
 
 VOID DIALOG_FileNew(VOID)
 {
-    /* Close any files and prompt to save changes */
-    if (!DoCloseFile())
+    if (!NOTEPAD_KeepEditsBeforeReplacing())
         return;
+    SetFileName(empty_str);
+    UpdateWindowCaption(TRUE);
 
     WaitCursor(TRUE);
 
     SetWindowText(Globals.hEdit, NULL);
     SendMessage(Globals.hEdit, EM_EMPTYUNDOBUFFER, 0, 0);
+    SendMessage(Globals.hEdit, EM_SETMODIFY, FALSE, 0);
     Globals.iEoln = EOLN_CRLF;
     Globals.encFile = ENCODING_DEFAULT;
 

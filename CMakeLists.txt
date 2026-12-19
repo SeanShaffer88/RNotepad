@@ -1,7 +1,7 @@
 # RNotepad --- Independent ReactOS Notepad
 
 # CMake minimum version
-cmake_minimum_required(VERSION 3.5)
+cmake_minimum_required(VERSION 3.16)
 
 # project name and languages
 project(RNotepad C RC)
@@ -83,10 +83,18 @@ if (NOT MSVC)
     target_link_options(notepad BEFORE PRIVATE -municode)
 endif()
 
+option(RNOTEPAD_ISOLATED "Do not read/write the user's registry, Recent Documents or roaming session (tests only)" OFF)
+if (RNOTEPAD_ISOLATED)
+    target_compile_definitions(notepad PRIVATE RNOTEPAD_ISOLATED)
+endif()
+
 target_include_directories(notepad PRIVATE ./ reactos/)
-target_link_libraries(notepad PRIVATE user32 gdi32 comctl32 comdlg32 advapi32 shell32 msvcrt kernel32)
+target_link_libraries(notepad PRIVATE user32 gdi32 comctl32 comdlg32 advapi32 shell32 kernel32 ole32)
 
 if (MSVC)
+    # The portable executable must launch without a separately installed VC runtime.
+    set_property(TARGET notepad PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
     # Use wWinMain
     target_link_options(notepad PRIVATE "/entry:wWinMainCRTStartup")
 
