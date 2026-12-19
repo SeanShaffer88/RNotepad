@@ -1,10 +1,25 @@
-# ![](img/notepad-32x32.png) Independent ReactOS Notepad
+# ![](img/notepad-32x32.png) RNotepad (NotepadDark fork)
 
 This is `"Independent ReactOS Notepad"` from [ReactOS](https://reactos.org/).
 
 ![(The screenshot)](img/screenshot.gif)
 
-It's a free and open source software for Windows XP and later.
+The fork's downloadable build targets **Windows 11 x64**. It is free and open source.
+
+## Run the portable build
+
+1. Download the x64 ZIP and checksum file from [Releases](https://github.com/SeanShaffer88/RNotepad/releases).
+2. Extract the entire ZIP to a folder you can write to, and launch its notepad.exe.
+   No installer or file association changes are required. The build is unsigned.
+3. Back up your recovery files before replacing a previous copy. Do not share
+   a writable program folder with other users if your documents are private.
+
+If you use PowerShell, compare the ZIP hash with the release checksum:
+
+    Get-FileHash .\RNotepad-1.0.0-win-x64.zip -Algorithm SHA256
+
+“Portable” means there is no installer. This build still uses the original
+Win32 settings key and Windows Recent Documents. It is not zero-footprint.
 
 <p align=center>
   <a href="https://reactos.org/">
@@ -52,19 +67,16 @@ It's a free and open source software for Windows XP and later.
 - Copyright Mário Kačmár /Mario Kacmar/ aka Kario (kario@szm.sk)
 - and more!
 
-## How to build?
+## Build from source
 
-Please use ReactOS Build Environment (RosBE).
+Use an x64 Visual Studio developer shell with MSVC, Windows SDK, CMake
+3.16 or later, and Ninja:
 
-```bash
-git clone https://github.com/katahiromz/RNotepad
-cd RNotepad
-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release .
-ninja
-strip notepad.exe
-```
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+    cmake --build build
 
-Tested on RosBE, Visual Studio 2015, and Visual Studio 2019.
+The Windows Release executable is build/notepad.exe. See
+[the release checklist](docs/RELEASE.md) for package layout and release checks.
 
 ## License
 
@@ -102,7 +114,7 @@ Recent Documents integration and uses only the executable's directory for
 its session. Do not distribute it as a normal build. Run:
 
 ```powershell
-python tests/windows_session_smoke.py build-test/notepad.exe --work-dir E:/DevWork/RNotepad-Session-Evidence
+python tests/windows_session_smoke.py build-test/notepad.exe --work-dir C:/Temp/RNotepad-Session-Evidence
 ```
 
 The test uses invented documents, a new Windows desktop and copied test

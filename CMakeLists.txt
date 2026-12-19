@@ -1,7 +1,7 @@
 # RNotepad --- Independent ReactOS Notepad
 
 # CMake minimum version
-cmake_minimum_required(VERSION 3.5)
+cmake_minimum_required(VERSION 3.16)
 
 # project name and languages
 project(RNotepad C RC)

@@ -1,10 +1,12 @@
-"""Native Win32 session smoke tests. Run only with an isolated test build.
+"""Native Win32 session smoke tests for an isolated build or a disposable VirtualBox guest.
 
 Each case copies the executable to disposable scratch and launches on a
-non-interactive desktop. No keystrokes, current document, or registry edits.
+non-interactive desktop. Use only synthetic documents. The normal production
+build touches settings and Recent Documents inside a disposable guest only.
 """
 import argparse
 import ctypes as C
+import hashlib
 from ctypes import wintypes as W
 from pathlib import Path
 import shutil
@@ -12,6 +14,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+import winreg
 
 U = C.WinDLL("user32", use_last_error=True)
 K = C.WinDLL("kernel32", use_last_error=True)
@@ -120,11 +123,22 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("isolated_build", type=lambda p: Path(p).resolve())
     ap.add_argument("--work-dir", type=Path, required=True)
+    ap.add_argument("--guest-sha256", help="production EXE SHA-256, only on a disposable VirtualBox guest")
     args = ap.parse_args()
-    # The test build cache is a second guard against using a normal product binary.
-    cache = args.isolated_build.parent / "CMakeCache.txt"
-    if not cache.is_file() or "RNOTEPAD_ISOLATED:BOOL=ON" not in cache.read_text(encoding="utf-8"):
-        raise SystemExit("Build with -DRNOTEPAD_ISOLATED=ON and use the EXE in the build folder.")
+    if args.guest_sha256:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\BIOS") as key:
+            model = winreg.QueryValueEx(key, "SystemProductName")[0]
+        if model != "VirtualBox":
+            raise SystemExit("Production tests require a disposable VirtualBox guest.")
+        if hashlib.sha256(args.isolated_build.read_bytes()).hexdigest() != args.guest_sha256.lower():
+            raise SystemExit("Production EXE does not match the expected SHA-256.")
+        for entry in ("session", "session.lock", "Recovery"):
+            if (args.isolated_build.parent / entry).exists():
+                raise SystemExit("Production test requires a newly extracted portable archive.")
+    else:
+        cache = args.isolated_build.parent / "CMakeCache.txt"
+        if not cache.is_file() or "RNOTEPAD_ISOLATED:BOOL=ON" not in cache.read_text(encoding="utf-8"):
+            raise SystemExit("Build with -DRNOTEPAD_ISOLATED=ON and use the EXE in the build folder.")
     desktop_name = "RNotepadRecovery-" + uuid.uuid4().hex
     old = get_desktop(get_tid())
     desktop = create_desktop(desktop_name, None, None, 0, 0x01FF, None)
@@ -155,7 +169,8 @@ def main():
         return (proc, *doc(proc.pid)) if wait_for_doc else proc
 
     try:
-        folder = prepare("close")
+        # Use the exact freshly extracted portable package on the first guest case.
+        folder = args.isolated_build.parent if args.guest_sha256 else prepare("close")
         proc, hwnd, edit = start(folder)
         replace(edit, "first launch\r\ncaf\u00e9 \U0001f331")
         normal_close(proc, hwnd)
